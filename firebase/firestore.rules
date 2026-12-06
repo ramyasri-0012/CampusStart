@@ -1,0 +1,193 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userRole() {
+      return isSignedIn() && request.auth.token.role != null
+        ? request.auth.token.role
+        : 'student';
+    }
+
+    function userUniversityId() {
+      return isSignedIn() && request.auth.token.universityId != null
+        ? request.auth.token.universityId
+        : '';
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && userRole() == 'super_admin';
+    }
+
+    function isUniversityAdmin(uniId) {
+      return isSuperAdmin() ||
+        (isSignedIn() && userRole() == 'university_admin' && userUniversityId() == uniId);
+    }
+
+    function isFacultyOrAdmin(uniId) {
+      return isUniversityAdmin(uniId) ||
+        (isSignedIn() && userRole() == 'faculty' && userUniversityId() == uniId);
+    }
+
+    function belongsToUniversity(uniId) {
+      return isSuperAdmin() || (isSignedIn() && userUniversityId() == uniId);
+    }
+
+    // Public catalog of universities for university discovery/selection
+    match /universities/{universityId} {
+      allow read: if true;
+      allow write: if isUniversityAdmin(universityId);
+
+      match /media/{mediaId} {
+        allow read: if true;
+        allow write: if isUniversityAdmin(universityId);
+      }
+
+      match /foodOutlets/{outletId} {
+        allow read: if true;
+        allow write: if isUniversityAdmin(universityId);
+      }
+    }
+
+    match /departments/{departmentId} {
+      allow read: if true;
+      allow create, update, delete: if isUniversityAdmin(
+        resource != null ? resource.data.universityId : request.resource.data.universityId
+      );
+    }
+
+    match /campusLocations/{locationId} {
+      allow read: if true;
+      allow create, update, delete: if isUniversityAdmin(
+        resource != null ? resource.data.universityId : request.resource.data.universityId
+      );
+    }
+
+    match /events/{eventId} {
+      allow read: if true;
+      allow create: if isFacultyOrAdmin(request.resource.data.universityId);
+      allow update, delete: if isFacultyOrAdmin(resource.data.universityId);
+    }
+
+    match /announcements/{announcementId} {
+      allow read: if true;
+      allow create: if isFacultyOrAdmin(request.resource.data.universityId);
+      allow update, delete: if isFacultyOrAdmin(resource.data.universityId);
+    }
+
+    match /faqs/{faqId} {
+      allow read: if true;
+      allow create, update, delete: if isUniversityAdmin(
+        resource != null ? resource.data.universityId : request.resource.data.universityId
+      );
+    }
+
+    match /clubs/{clubId} {
+      allow read: if true;
+      allow create, update, delete: if isUniversityAdmin(
+        resource != null ? resource.data.universityId : request.resource.data.universityId
+      );
+
+      match /membershipRequests/{uid} {
+        allow read: if isSignedIn() && (request.auth.uid == uid || isUniversityAdmin(get(/databases/$(database)/documents/clubs/$(clubId)).data.universityId));
+        allow create, update: if isSignedIn() && request.auth.uid == uid;
+        allow delete: if isSignedIn() && (request.auth.uid == uid || isUniversityAdmin(get(/databases/$(database)/documents/clubs/$(clubId)).data.universityId));
+      }
+    }
+
+    // Student profile & personal subcollections: strict owner isolation; role cannot be escalated by client
+    match /students/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isUniversityAdmin(resource.data.universityId));
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        && (!('role' in request.resource.data) || request.resource.data.role == 'student');
+      allow update: if isSignedIn()
+        && request.auth.uid == uid
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']));
+      allow delete: if isSuperAdmin() || (isSignedIn() && request.auth.uid == uid);
+
+      match /onboardingProgress/{taskId} {
+        allow read, write: if isSignedIn() && request.auth.uid == uid;
+      }
+
+      match /academicTasks/{itemId} {
+        allow read, write: if isSignedIn() && request.auth.uid == uid;
+      }
+    }
+
+    // Marketplace: tenant-isolated for authenticated university members
+    match /marketplaceListings/{listingId} {
+      allow read: if isSignedIn() && belongsToUniversity(resource.data.universityId);
+      allow create: if isSignedIn()
+        && belongsToUniversity(request.resource.data.universityId)
+        && request.resource.data.sellerUid == request.auth.uid
+        && request.resource.data.status == 'ACTIVE';
+      allow update: if isSignedIn() && (
+        (resource.data.sellerUid == request.auth.uid && belongsToUniversity(resource.data.universityId))
+        || isUniversityAdmin(resource.data.universityId)
+      );
+      allow delete: if isSignedIn() && (
+        resource.data.sellerUid == request.auth.uid || isUniversityAdmin(resource.data.universityId)
+      );
+    }
+
+    // Lost and Found: tenant-isolated, personal details protected
+    match /lostAndFound/{reportId} {
+      allow read: if isSignedIn() && belongsToUniversity(resource.data.universityId);
+      allow create: if isSignedIn()
+        && belongsToUniversity(request.resource.data.universityId)
+        && request.resource.data.reporterUid == request.auth.uid;
+      allow update, delete: if isSignedIn() && (
+        resource.data.reporterUid == request.auth.uid || isUniversityAdmin(resource.data.universityId)
+      );
+    }
+
+    // Support tickets: private to student owner & their university's admins
+    match /supportTickets/{ticketId} {
+      allow read: if isSignedIn() && (
+        resource.data.studentUid == request.auth.uid || isUniversityAdmin(resource.data.universityId)
+      );
+      allow create: if isSignedIn()
+        && belongsToUniversity(request.resource.data.universityId)
+        && request.resource.data.studentUid == request.auth.uid
+        && request.resource.data.status == 'SUBMITTED';
+      allow update: if isUniversityAdmin(resource.data.universityId);
+      allow delete: if isUniversityAdmin(resource.data.universityId);
+    }
+
+    match /feedback/{feedbackId} {
+      allow read: if isSignedIn() && (
+        resource.data.uid == request.auth.uid || isUniversityAdmin(resource.data.universityId)
+      );
+      allow create: if isSignedIn()
+        && belongsToUniversity(request.resource.data.universityId)
+        && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if isUniversityAdmin(resource.data.universityId);
+    }
+
+    match /aiConversations/{uid} {
+      allow read, write: if isSignedIn() && request.auth.uid == uid;
+      match /sessions/{sessionId} {
+        allow read, write: if isSignedIn() && request.auth.uid == uid;
+        match /messages/{messageId} {
+          allow read, write: if isSignedIn() && request.auth.uid == uid;
+        }
+      }
+    }
+
+    // AI Knowledge Docs: server-side Cloud Functions & university admins only
+    match /aiKnowledgeDocuments/{docId} {
+      allow read, write: if isUniversityAdmin(
+        resource != null ? resource.data.universityId : request.resource.data.universityId
+      );
+    }
+
+    match /appConfigurations/{universityId} {
+      allow read: if true;
+      allow write: if isUniversityAdmin(universityId);
+    }
+  }
+}

@@ -1,0 +1,44 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isUniversityAdmin(uniId) {
+      return isSignedIn() && (
+        request.auth.token.role == 'super_admin' ||
+        (request.auth.token.role == 'university_admin' && request.auth.token.universityId == uniId)
+      );
+    }
+
+    function isSafeImageUpload() {
+      return request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+    }
+
+    function isSafeAdminMediaUpload() {
+      return request.resource != null
+        && request.resource.size <= 50 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('image/(jpeg|png|webp)') ||
+          request.resource.contentType.matches('video/(mp4|webm)') ||
+          request.resource.contentType == 'application/pdf'
+        );
+    }
+
+    // University official media (logos, gallery, intro videos, notices)
+    match /universities/{universityId}/{allPaths=**} {
+      allow read: if true;
+      allow write: if isUniversityAdmin(universityId) && isSafeAdminMediaUpload();
+    }
+
+    // User-owned avatars & ticket/marketplace/lost-and-found attachments
+    match /users/{uid}/uploads/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == uid && isSafeImageUpload();
+    }
+  }
+}
